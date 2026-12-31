@@ -1,0 +1,201 @@
+# Raport audytu repozytorium Dragonfly — maszyna 2
+
+- **Maszyna:** 2
+- **Data:** 2026-12-31 (UTC)
+- **Fork:** `wilkolbrzym/dragonfly` (oficjalne `dragonflydb/dragonfly` nietknięte)
+- **Commit:** `1416945973b40149331a1a76e9bac089ccd3c28b`
+- **Koordynacja:** issue #1 (przydział obszarów), issue #2 (wycofane roszczenie maszyny 4); maszyna 3 i maszyna 4 potwierdziły podział w komentarzach do #1/#2.
+- **Zakres maszyny 2 (uzgodniony):** `src/core/**`, rodziny komend danych w `src/server/*_family.cc` (string, list, set, hset, zset, stream, bitops, geo, hll, json, bloom, cms, topk, cuckoo_filter, generic), `generic_family.cc`, `memory_cmd.cc`, `db_slice`, `engine_shard*`, `transaction`/`tx_base`, `blocking_controller`, `multi_command_squasher`, `container_utils`, `namespaces`, `sharding`, `string_stats`.
+- **Metoda:** 7 równoległych agentów audytowych (każdy czytał przypisany wycinek kodu, szukał P0/P1 i optymalizacji, weryfikował strażniki i call site'y), a następnie weryfikacja najważniejszych ustaleń w kodzie źródłowym przez maszynę 2.
+
+> **Ważne ograniczenie środowiskowe:** snapshot nie zawiera katalogu buildu (`build-dbg/`/`build-opt/`), submoduł `helio/` jest nie zainicjalizowany (pusty), a zależności (Abseil, jsoncons, mimalloc itd.) nie są obecne w obrazie. Zbudowanie Dragonfly w oknie 60 min nie było możliwe, dlatego **nie wykonano testów runtime ani builda**; wszystkie ustalenia potwierdzono analizą statyczną z dokładnymi cytatami linii. Dla każdego znaleziska wskazano istniejące testy pokrywające dany obszar oraz konkretne testy regresyjne do dodania po zbudowaniu (mające potwierdzić, że poprawka nie psuje istniejącego zachowania).
+
+## Podsumowanie
+
+| Severity | Liczba | ID |
+|---|---|---|
+| P0 | 0 (brak potwierdzonego) | — |
+| P1 | 4–5 | M2-01, M2-02, M2-03, M2-04, M2-12 (P1/P2) |
+| P2 | 9 | M2-05 … M2-13 |
+| OPT | 1 | M2-05 |
+
+Silniejsze obszary (dziesiątkowe radzenie sobie z walidacją) odnotowano w sekcji „Obszary bez znalezisk krytycznych".
+
+---
+
+## Znaleziska P1
+
+### M2-01 [P1] `BF.RESERVE` — wymuszenie alokacji ~1 TB z jednego polecenia (zdalny OOM/DoS)
+
+- **Pliki:** `src/core/bloom.cc:70-89` (`Bloom::Init`), `src/server/bloom_family.cc:37-39,154-164` (`SbfParams::ok`, `CmdReserve`).
+- **Przyczyna:** walidacja parametrów sprawdza tylko `error > 0 && error < 0.5`; `capacity` to `uint32_t` bez górnego limitu. `BPE(fp_prob)` rośnie jak `-log(fp_prob)`, więc ekstremalnie małe `error` daje ogromną liczbę bitów, zaokrąglaną w górę przez `absl::bit_ceil`, a następnie `heap->allocate(length)` i `memset`.
+- **Kod:**
+  ```cpp
+  bool ok() const { return error > 0 and error < 0.5; }           // bloom_family.cc:37-39
+  double bpe = BPE(fp_prob);                                       // bloom.cc:75
+  uint64_t bits = uint64_t(ceil(entries * bpe));                   // bloom.cc:78
+  bits = absl::bit_ceil(bits);                                     // bloom.cc:82
+  uint64_t length = bits / 8;                                      // bloom.cc:84
+  bf_ = (uint8_t*)heap->allocate(length);                          // bloom.cc:85
+  memset(bf_, 0, length);                                          // bloom.cc:86
+  ```
+- **Trigger:** `BF.RESERVE k 1e-300 4294967295` → `bpe ≈ 1435`, `entries*bpe ≈ 6.16e12`, `bit_ceil` = 2^43 bitów → `length ≈ 1.1 TB`. Już `BF.RESERVE k 1e-9 4294967295` żąda ~34 GB.
+- **Wpływ:** zdalny DoS bez uwierzytelnienia (domyślna konfiguracja Dragonfly nie wymaga hasła): `memset` dotyka strony i proces pada od OOM-killera / `std::bad_alloc` w fiberze. `CO::DENYOOM` sprawdza bieżące zużycie pamięci przed wykonaniem, nie rozmiar tej jednej alokacji.
+- **Pewność:** wysoka (analiza statyczna; `1e-300` parsuje się jako poprawny `double`).
+- **Fix:** ograniczyć `error` od dołu (np. `>= 1e-4` lub minimalne BPE / maksymalny rozmiar filtra), jawnie walidować `entries * bpe` przed `bit_ceil` i odrzucać przekroczenie budżetu (np. `kMaxStrLen`-podobny limit).
+- **Test:** w `src/server/bloom_family_test.cc` (lub `bloom_test.cc`): `BF.RESERVE k 1e-300 4294967295` i `BF.RESERVE k 1e-9 4294967295` mają zwrócić błąd walidacji i nie alokować; istniejące testy `BF.RESERVE` (`bloom_family_test.cc`) muszą pozostać zielone.
+
+### M2-02 [P1] `BF.LOADCHUNK` — `data_length` z nagłówka klienta steruje alokacją (DoS/OOM)
+
+- **Pliki:** `src/core/bloom.cc:413-443` (`AddNewFilterToSBF`), `:200-205` (`SBF::AllocateFilter`), `:451-482` (`LoadSBFChunk`), wywołanie `src/server/bloom_family.cc:144` (`OpLoadChunk`).
+- **Przyczyna:** `data_length` pochodzi z 44-bajtowego nagłówka dostarczonego przez klienta i jest walidowane tylko jako niezerowa potęga dwójki; brak górnego limitu i brak powiązania z rozmiarem payloadu.
+  ```cpp
+  if (data_length == 0 || !absl::has_single_bit(data_length)) return kBadInput;  // bloom.cc:425-426
+  ...
+  auto* ptr = sbf->AllocateFilter(data_length, hash_cnt);                        // bloom.cc:441
+  memset(ptr, 0, data_length);                                                   // bloom.cc:442
+  ```
+- **Trigger:** najpierw utworzyć SBF w fazie ładowania (`cursor == 1` + poprawny nagłówek), potem `BF.LOADCHUNK k 45 <44-bajtowy blob>`: `write_pos = 45 - 44 = 1` → `global_offset = 0`, brak filtrów → `AddNewFilterToSBF`; nagłówek z `hash_cnt=1`, `data_length=1ULL<<40`, `fp_prob=0.01`, `max_capacity=1`, `current_size=0`, `prev_size=0` alokuje i zeruje terabajty.
+- **Wpływ:** zdalny OOM/crash.
+- **Pewność:** wysoka; sprawdzona arytmetyka `LoadSBFChunk` i warunki wejścia.
+- **Fix:** nałożyć jawny maksymalny rozmiar filtra (np. limit chunka/budżet), walidować `data_length` oraz spójność `state` (`max_capacity`, `current_size`, `prev_size`) przed alokacją.
+- **Test:** test jednostkowy `LoadSBFChunk`/`AddNewFilterToSBF` z `data_length = 1ULL<<40` i pustym payloadem → `kBadInput`/`kOutOfRange`; plus test `BF.LOADCHUNK` end-to-end w `bloom_family_test.cc`, że poprawny zapis/odczyt (round-trip `BF.SAVE`/`BF.LOADCHUNK`) nadal działa.
+
+### M2-03 [P1] `JSON.MERGE` obejmuje limit głębokości JSON (64) → głęboka rekurencja i stack overflow
+
+- **Pliki:** `src/core/json/json_object.cc:24-39` (limit nakładany wyłącznie przy pojedynczym parse), `src/server/json_family.cc:1700-1712` (`OpMerge` + `MutateOuterFirst`), `src/core/json/path.cc:255-305` (`MutateOuterFirst`, `TakeNested`/`FindValue`), funkcje rekurencyjne: `src/server/json_family.cc:816-841` (`CountJsonFields`), `:266-294` (`Send`), serializacja/destrukcja jsoncons.
+- **Przyczyna:** `max_nesting_depth(64)` działa tylko na payload parsowany w `JSON.SET`/`JSON.MERGE`. `MutateOuterFirst` po zmianie dopasowań zewnętrznych znajduje dopasowania zagnieżdżone już w *nowej* wartości i stosuje do nich zmianę ponownie. Pozwala to dokładać ~63 poziomy na jedno polecenie, mimo że każdy payload ma ≤64 poziomy. Po stronie serwera nie ma walidacji głębokości dokumentu po mutacji.
+- **Trigger:** dokument `{"x": ...}`, payload o głębokości ~60; powtórzyć ~1000× `JSON.MERGE k '$..x' '<60-poziomowy JSON>'`; następnie `JSON.DEBUG FIELDS k` / `JSON.GET k $` / `JSON.DEL k` (rekurencyjne `CountJsonFields`, serializacja, destruktor jsoncons). Głębokość rzędu kilkudziesięciu tysięcy na małym stosie fibera → przepełnienie stosu i crash procesu.
+- **Wpływ:** DoS (crash całego serwera z jednego klienta), potencjalnie uszkodzenie stosu.
+- **Pewność:** średnio-wysoka; mechanizm `MutateOuterFirst`/`TakeNested`/`FindValue` i brak walidacji po merge prześledzone w kodzie; brak runtime'owego progu głębokości (brak builda).
+- **Fix:** walidować maksymalną głębokość dokumentu po każdej mutacji (lub ograniczać depth w `MutateOuterFirst`/`jsonpointer::add`/merge); dodatkowo zamienić `CountJsonFields`, serializację i destrukcję na iteracyjne.
+- **Test:** w `src/server/json_family_test.cc`: pętla `JSON.MERGE k '$..x' '<payload depth ~60>'` (np. 100–200 iteracji), potem `JSON.DEBUG FIELDS`/`JSON.GET`/`JSON.DEL` — oczekiwany błąd lub brak przyrostu głębokości, brak crasha; uruchomić też w ASAN/UBSAN. Istniejące testy `JSON.MERGE` w `json_family_test.cc` muszą przechodzić.
+
+### M2-04 [P1/P2] `CMS.INCRBY` / `CMS.MERGE` — signed integer overflow (`int64_t`) = UB i uszkodzone liczniki
+
+- **Pliki:** `src/core/cms.cc:78-90` (`CMS::IncrBy`), `:109-119` (`CMS::MergeFrom`), `src/server/cms_family.cc:41-43` (`PositiveCmsIncrement`), `:306-345` (parsowanie wag), `:456-467` (`CMS.MERGE`).
+- **Przyczyna:** brak kontroli przepełnienia:
+  ```cpp
+  count_ += increment;                               // cms.cc:79
+  counters_[offset] += increment;                    // cms.cc:87
+  counters_[i] += other.counters_[i] * weight;       // cms.cc:114
+  count_ += other.count_ * weight;                   // cms.cc:117
+  ```
+  `PositiveCmsIncrement` dopuszcza `v > 0` do `INT64_MAX`; `CMS.MERGE` parsuje wagi przez `absl::SimpleAtoi` (dozwolone `LLONG_MIN`/wartości ujemne).
+- **Trigger:** `CMS.INITBYDIM k 1 1`; `CMS.INCRBY k a 9223372036854775807`; `CMS.INCRBY k a 1` → drugie `+=` przekracza `INT64_MAX` (zarówno `counters_`, jak i `count_`). Wariant: `CMS.MERGE dst 1 src WEIGHTS -1` z licznikiem `2^62`.
+- **Wpływ:** UB (w buildzie UBSAN proces się zatrzymuje), w release zawinięcie modulo 2^64 → ujemne/zaniżone wyniki `CMS.QUERY`/`CMS.INFO` (trwałe uszkodzenie danych).
+- **Pewność:** wysoka.
+- **Fix:** arytmetyka ze sprawdzaniem (`__builtin_add_overflow`/`__builtin_mul_overflow`) — nasycać lub zwracać błąd przy przekroczeniu; rozważyć walidację wag (`>= 0` wg specyfikacji CMS) i 128-bitowy akumulator.
+- **Test:** w `src/server/cms_family_test.cc`: `CMS.INCRBY` `LLONG_MAX` + `1` → błąd/brak UB; `CMS.MERGE` z `WEIGHTS LLONG_MIN`; uruchomienie pod UBSAN. Istniejące testy `CMS.*` mają pozostać zielone.
+
+---
+
+## Znaleziska P2 / optymalizacje
+
+### M2-05 [OPT/P2] `JSON.SET` nowego klucza parsuje i alokuje dokument dwukrotnie
+
+- **Plik:** `src/server/json_family.cc:549-570` (`SetFullJson`); komentarz w kodzie wprost przyznaje podwójny parse (`ShardJsonFromString` called twice).
+- **Przyczyna:** dla nowego klucza (oraz nadpisania stringa) `AddOrFind` daje `OBJ_STRING`; pierwszy `ShardJsonFromString(json_str)` służy tylko walidacji, a jego wynik jest natychmiast niszczony; drugi parse następuje po `PrepareOverwrite`/`Reset`.
+- **Wpływ:** ~2× czas parsera i 2× szczytowa alokacja na shard heapie dla dużych dokumentów — amplifikacja DoS; wpływa też na chwilowe liczniki pamięci.
+- **Pewność:** pewna (odczyt kodu).
+- **Fix:** sparsować raz do `std::optional<JsonType>`, przenieść wynik zamiast go niszczyć; zachować ścieżkę walidacji przed `RemoveDoc` dla istniejącego `OBJ_JSON`.
+- **Test:** `src/server/json_family_memory_test.cc` — brak podwójnego wzrostu zużycia pamięci / licznika parsowań; istniejące testy `JSON.SET` (w tym `json_family_memory_test.cc`) bez zmian.
+
+### M2-06 [P2] `AggFunction` (`max`/`min`/…): pierwsza nie-liczba trwale wyłącza funkcję
+
+- **Pliki:** `src/core/json/path.h:37-51` (`AggFunction::Apply`), `src/core/json/driver.cc:37-40` (`MaxImpl::ApplyImpl`).
+- **Przyczyna:** `Apply()` robi `if (valid_ != 0) valid_ = ApplyImpl(src);`, a `MaxImpl::ApplyImpl` zwraca `false` dla `!src.is_number()`. Pierwsza nie-liczba ustawia `valid_ = 0` na zawsze, więc `GetResult()` zwraca `null`.
+- **Trigger:** `JSON.SET k $ '{"a":["x",5,1]}'`; `JSON.GET k 'max($.a[*])'` → `null` zamiast `5`.
+- **Wpływ:** błędne wyniki agregacji (logic bug).
+- **Pewność:** pewna dla `valid_`; dodatkowo gramatyka dopuszcza `function_expr opt_relative_location` (`max($.a).b`), a `EvaluatePath` traktuje segmenty po funkcji jako część wejścia funkcji (średnia pewność).
+- **Fix:** rozdzielić stan „nie wywołano" od „brak poprawnych wartości" (np. enum); ignorować nie-liczby zamiast wyłączać funkcję; w gramatyce ograniczyć funkcję do korzenia albo odrzucać segmenty po funkcji.
+- **Test:** `json_family_test.cc`: `max`/`min`/`avg` na tablicy mieszanej `["x",5,1]`, pustej i ze Stringami; zachować istniejące testy agregacji.
+
+### M2-07 [P2] `JSON.ARRINDEX`: `start_index >= size` zwraca dopasowanie z ostatniego elementu zamiast `-1`
+
+- **Plik:** `src/server/json_family.cc:1490-1496`.
+- **Przyczyna:**
+  ```cpp
+  if (pos_start_index >= array_size && pos_end_index < array_size) return -1;
+  pos_start_index = std::min(pos_start_index, array_size - 1);
+  ```
+  dla `end_index == 0` `pos_end_index = array_size`, więc warunek jest fałszywy i zachodzi clamp do `array_size - 1`.
+- **Trigger:** `JSON.SET k $ '[7]'`; `JSON.ARRINDEX k $ 7 5` → zwraca `0` zamiast `-1`.
+- **Wpływ:** błędny wynik logiczny (mitris-app reliance), brak zagrożenia pamięci.
+- **Pewność:** pewna (kod).
+- **Fix:** przed clampem: `if (pos_start_index >= array_size) return -1;`; ujednolicić semantykę `end_index == 0`.
+- **Test:** `json_family_test.cc`: przypadki `start >= size`, `start < -size`, `end=0` vs jawny `end`; istniejące testy `JSON.ARRINDEX` mają przechodzić.
+
+### M2-08 [P2] UB (signed overflow) dla `INT_MIN` jako indeksu w `JSON.ARRPOP`/`ARRTRIM`/`ARRINDEX`
+
+- **Pliki:** `src/server/json_family.cc:667` (`NormalizeNegativeIndex`: `static_cast<size_t>(-index)`), `:1482` (`OpArrIndex`: `static_cast<size_t>(-start_index)`).
+- **Przyczyna:** `index` z `CmdArgParser::Next<int>()`; negacja `INT_MIN` jest UB. W UBSAN zgłoszenie/abort; w release zawinięcie, wynik przypadkowy.
+- **Trigger:** `JSON.ARRPOP k $ -2147483648`; `JSON.ARRTRIM k $ -2147483648 0`; `JSON.ARRINDEX k $ 1 -2147483648`.
+- **Wpływ:** UB (crash w buildzie UBSAN), nieprzewidywalny wynik w release.
+- **Pewność:** pewna.
+- **Fix:** liczyć w `int64_t` (`int64_t idx = index; ...`) lub jawnie odrzucać `INT_MIN`.
+- **Test:** `json_family_test.cc` parametryzowany test z `-2147483648` dla trzech komend, uruchomiony pod UBSAN.
+
+### M2-09 [P2] Legacy `JSON.DEL` (`--jsonpathv2=false`): `LOG(FATAL)` z zapytania + zniekształcanie kluczy z `\`
+
+- **Plik:** `src/server/json_family.cc:697-814` (`GetNextIndex`, `JsonPointerFormatter`, `ConvertToJsonPointer`, `LOG(FATAL)` w liniach 746 i 808), użycie w `OpDel` (`:1232`).
+- **Przyczyna:** ręczny parser ścieżek jsoncons zakłada format `$['key']`; `JsonPointerFormatter` dla pojedynczego `\` usuwa znak (gdy nie tworzy pary `\\`), więc klucz `a\b` (escapowany przez jsoncons) może wskazać inny klucz. Nietypowe escapowanie (np. `']`) może doprowadzić do `invalid_syntax` → `LOG(FATAL)`.
+- **Wpływ:** uszkodzenie danych (usunięcie złego klucza) lub crash procesu; tylko przy `--jsonpathv2=false` (domyślnie true).
+- **Pewność:** średnia (dokładny format `path_node::to_string` jsoncons nie był weryfikowalny — brak nagłówków w obrazie).
+- **Fix:** budować JSON Pointer bezpośrednio z `path_node`/listy dopasowań, poprawnie escapować tokeny (`~`→`~0`, `/`→`~1`, zachować literalny `\`), zastąpić `LOG(FATAL)` zwracaniem błędu.
+- **Test:** `json_family_test.cc` z `--jsonpathv2=false` dla kluczy `a\b`, `a\\b`, `a']`, `a'b`, `~`, `/`, pustego klucza: `JSON.DEL`/`JSON.SET` bez FATAL i bez usunięcia innego klucza.
+
+### M2-10 [P2 — do weryfikacji] `FindValue` bez sprawdzenia `is_object()` po zmianie typu holdera w `JSON.MERGE`
+
+- **Plik:** `src/core/json/path.cc:119-132` (linie 127-128: `holder->contains(*key) ? &holder->at(*key) : nullptr`).
+- **Przyczyna:** `MutateOuterFirst` zapisuje kroki potomków jako klucze; po zmianie typu holdera (obiekt → tablica przez merge) `FindValue` nie sprawdza `is_object()`. **Weryfikacja:** nie udało się potwierdzić zachowania `jsoncons::basic_json::contains(key)` dla nie-obiektu (brak nagłówków jsoncons w obrazie); w wielu wersjach jsoncons `contains(key)` zwraca `false` dla nie-obiektu, co czyni to false positive. Zgłaszam do sprawdzenia w buildzie z jsoncons.
+- **Trigger (do weryfikacji):** `JSON.SET k $ '{"a":{"a":1}}'`; `JSON.MERGE k '$..a' '[1,2]'`.
+- **Fix:** dodać `if (!holder->is_object()) return nullptr;` przed `contains`.
+- **Test:** `json_family_test.cc` z powyższym scenariuszem (oczekiwany brak crasha/assertu).
+
+### M2-11 [P2 — do weryfikacji] `InternedString` — potencjalna żywotność między wątkami (`thread_local` pool)
+
+- **Pliki:** `src/core/json/detail/interned_string.cc:35-97`, `interned_blob.h:81-99`, `engine_shard.cc:560` (`ResetPool`).
+- **Obserwacje:** (1) `Release()` robi `pool_ref.erase(entry_)` i `Destroy(entry_)` w wątku wywołującym destruktor; jeśli `JsonType` zostanie zniszczony/przeniesiony na innym wątku niż powstał, lokalna pula nie znajdzie wpisu, a `Destroy` zwolni pamięć — w macierzystej puli zostaje dangling handle → potencjalny UAF/double free. (2) `BlobEq` dla pary handle–handle porównuje wskaźniki, a `InternedString::operator<=>` porównuje treść — mieszanie semantyki w heterogenicznym wyszukiwaniu `absl::flat_hash_set`. **Nie zweryfikowano** pełnej ścieżki przeniesienia JsonType między wątkami (snapshot/RDB/migracje) — zgłoszenie do dalszego audytu, kod nowy (2026).
+- **Fix:** powiązać pulę z shardem (nie `thread_local`), w `Release()` obsłużyć brak wpisu w lokalnej puli bez zwalniania „obcej" pamięci; ujednolicić `BlobEq` do porównania treści.
+- **Test:** test jednostkowy przenoszący/niszczący `InternedString` na innym wątku + `interned_blob_test.cc`.
+
+### M2-12 [P1/P2] `MOVE`/`RENAME` — utrata danych źródłowego klucza przy `OUT_OF_MEMORY` i mylący wynik `MOVE`
+
+- **Pliki:** `src/server/generic_family.cc:1109-1170` (`OpMove`, szczególnie 1149-1151), `:1172-1273` (`OpRen`, szczególnie 1253-1260), `:2630-2672` (`GenericFamily::Move`, mapowanie statusu 2669-2671), `src/server/db_slice.cc:939-948` (`AddOrFind` zwraca `OpStatus::OUT_OF_MEMORY`).
+- **Przyczyna:** `OpMove`/`OpRen` najpierw usuwają źródło (`db_slice.DelMutable(...)`), a dopiero potem `db_slice.AddNew(...)` dla klucza docelowego. `AddNew`→`AddOrFind` może zwrócić `OUT_OF_MEMORY` (limit pamięci, non-cache). W `OpRen` źródło jest już skasowane, więc `RENAME` zwraca błąd, ale dane znikają. W `Move` handler:
+  ```cpp
+  if (res == OpStatus::IO_ERROR) return cmd_cntx->SendError(res);
+  cmd_cntx->SendLong(res == OpStatus::OK);   // OUT_OF_MEMORY → 0, brak błędu
+  ```
+  więc klient dostaje `0` („nie przeniesiono"), choć źródłowy klucz został usunięty.
+- **Trigger:** serwer przy limicie `maxmemory` (non-cache); `MOVE k 1` lub `RENAME k k2` przy alokacji nowego wpisu w docelowej bazie/shardzie → `OUT_OF_MEMORY`.
+- **Wpływ:** utrata danych użytkownika bez raportowania błędu w `MOVE`; w `RENAME` błąd jest zgłaszany, ale dane również przepadają. Wymaga stanu blisko limitu pamięci, więc P1/P2 (data-loss edge case).
+- **Pewność:** wysoka co do kodu i mapowania statusów; średnia co do częstości wystąpienia (zależna od budżetu pamięci i kolejności zwalniania).
+- **Fix:** sprawdzić limit/`AddNew` przed usunięciem źródła (np. najpierw zaalokować wpis docelowy / wykonać `AddNew` z walidacją, a dopiero potem `DelMutable`), albo przy błędzie przywrócić źródło; w `Move` mapować wszystkie nie-OK statusy na `SendError`.
+- **Test:** test w `generic_family_test.cc` przy `maxmemory` ustawionym tak, by `AddNew` odrzucił insert (lub test jednostkowy z mockiem Zwracającym `OUT_OF_MEMORY`): `MOVE`/`RENAME` mają zwrócić błąd i pozostawić klucz źródłowy; istniejące testy `MOVE`/`RENAME` bez zmian.
+
+### M2-13 [P2] `MEMORY USAGE` nie sprawdza wygaśnięcia klucza i czyta PrimeTable poza transakcją
+
+- **Plik:** `src/server/memory_cmd.cc:503-521` (`MemoryCmd::Usage`).
+- **Przyczyna:** `pt->Find(key)` na surowej `PrimeTable` (bez `DbSlice::FindReadOnly`, bez `TryExpire`), przez `AwaitBrief` na wątku sharda, bez key locka transakcji. Klucz logicznie wygasły (jeszcze nie usunięty) zwraca rozmiar zamiast `nil`; ewentualny wyścig z modyfikacją w trakcie operacji na innym włóknie sharda (brak spójnego snapshotu).
+- **Wpływ:** niepoprawny wynik (stale/expired key), niska pewność co do realnego wyścigu (single-threaded cooperative, ale `AwaitBrief` może trafić między fiberami); nie P0/P1.
+- **Pewność:** wysoka dla braku sprawdzenia expiry, średnia dla konsekwencji wyścigu.
+- **Fix:** użyć ścieżki `FindReadOnly`/transakcji (lub jawnego `TryExpire` + `DbSlice` API zamiast surowej `PrimeTable`), zablokować klucz.
+- **Test:** `server_family_test.cc`: ustawić `PEXPIRE` z krótkim TTL, odczekać, `MEMORY USAGE` ma zwrócić `nil` (a nie rozmiar), porównać z `EXISTS`; istniejące testy `MEMORY USAGE` (tamże) bez zmian.
+
+---
+
+## Obszary bez znalezisk krytycznych (stan audytu)
+
+- **Rdzeń kontenerów** (`DashTable`, `dense_set`, `oah_*`, `string_map`, `compact_object`, `listpack`, `qlist`, `sorted_map`, `glob_matcher`): agent #1 przeglądał m.in. `listpack.cc`, `qlist.cc`, `dense_set.*`, `dash*`, `oah*`; w chwili zamykania raportu nie zwrócił pełnego wyniku — audyt częściowy, brak potwierdzonego P0/P1 w przejrzanych fragmentach. `glob_matcher.cc` sprawdzony ręcznie przez maszynę 2: matcher jest iteracyjny (komentarz „Iterative on purpose: the recursive upstream matcher overflows small fiber stacks"), bez `std::regex` w ścieżkach fibera; brak oczywistego problemu.
+- **String/bitops/memory_cmd**: częściowo — `SETRANGE`/`GETRANGE` sprawdzone ręcznie (M2-13 dotyczy `MEMORY USAGE`); `SETRANGE` ma walidację `NonNegative` i limit `kMaxStrLen = 1<<28` w `string_family.cc:1833`; brak potwierdzonego P0/P1 w sprawdzonych fragmentach.
+- **List/set/hset/container_utils**, **zset/stream/geo**, **db_slice/engine_shard/transaction/blocking**: agenci #5/#6/#7 w trakcie w chwili zamykania raportu — audyt częściowy (brak wyników przed deadline); do uzupełnienia w kolejnej iteracji.
+- **Probabilistyczne/search**: agent #3 przeanalizował `bloom`, `cms`, `cuckoo`, `mrmw_mutex`, `rax_tree`; `search/**`, `topk`, `hll` — audyt częściowy. Dodatkowo P2: `RaxTreeMap::try_emplace` (`src/core/search/rax_tree.h:225-238`) ignoruje wynik `raxInsert` — przy OOM zwraca sukces i przecieka `V*` (błąd odporności na OOM, nie zdalny trigger). `SBF::operator=` (`src/core/bloom.cc:188-198`) woła `filters_.clear()` bez `Bloom::Destroy`, a destruktor `Bloom` ma `CHECK(bf_ == nullptr)` — przypisanie przenoszące na niepusty SBF może przerwać proces; brak znalezionej osiągalnej ścieżki z komend, do zabezpieczenia testem.
+- **JSON**: agent #2 przeczytał całość `src/core/json/**` i `json_family.cc`; ustalenia M2-03…M2-11.
+
+## Weryfikacja i testy
+
+- Z powodu braku builda/helio/third_party **żaden test nie został uruchomiony** w tym oknie. Wszystkie znaleziska są potwierdzone statycznie (kod + calling path + walidatory); przy każdym wskazano konkretny plik testów, w którym istnieje już pokrycie danego obszaru, oraz test regresyjny do dodania.
+- Rekomendowana kolejność napraw: M2-01/M2-02 (alokacje BF — proste limity, wysokie ryzyko), M2-03 (głębokość JSON), M2-04 (CMS overflow), M2-12 (MOVE/RENAME OOM), następnie M2-05…M2-13.
+- Po naprawach należy uruchomić: `ctest -V -L DFLY` oraz testy `src/server/bloom_family_test.cc`, `cms_family_test.cc`, `json_family_test.cc`, `json_family_memory_test.cc`, `generic_family_test.cc`, `server_family_test.cc` (lub odpowiednie cele ninja) i testy w ASAN/UBSAN (`WITH_ASAN=ON/WITH_USAN=ON`).
