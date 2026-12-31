@@ -21,10 +21,11 @@
 ## Podsumowanie
 
 - **P0:** brak potwierdzonych.
-- **P1:** 3 pozycje (HTTP `/api` auth/ACL + dostęp do komend administracyjnych; deadlock `CONFIG SET`
-  pod globalnym mutexem; runtime downgrade TLS przez `CONFIG SET tls false`).
-- **P2:** 5 pozycji.
-- **P3 / optymalizacje:** 5 pozycji.
+- **P1:** 5 pozycji (HTTP `/api` auth/ACL + dostęp do komend administracyjnych; deadlock `CONFIG SET`
+  pod globalnym mutexem; runtime downgrade TLS przez `CONFIG SET tls false`; OOB read w `ParseLen`;
+  segmentacyjny desync parsera RESP/inline).
+- **P2:** 8 pozycji (w tym 3 z aneksu A – parsery RESP/Memcached).
+- **P3 / optymalizacje:** 8 pozycji (w tym 3 z aneksu A + lista optymalizacji parserów).
 
 ---
 
@@ -198,6 +199,106 @@
 
 5. **Porównanie hasła HTTP nie jest stałoczasowe** (`password == pass` w
    `main_service.cc:3168`) — patrz P1-1; na ścieżce sieciowej użyć porównania stałoczasowego.
+
+---
+
+## Aneks A – parsery RESP / Memcached (wyniki agenta 2, dostarczone po zamknięciu części głównej)
+
+### P1-4. OOB read i możliwa długość `SIZE_MAX` w `RespSrvParser::ParseLen`
+
+- **Plik:** `src/facade/resp_srv_parser.cc:182-210` (odczyt `pos[-1]` w linii 205, obliczenie
+  długości w linii 210)
+- **Root cause:** `ParseLen` zakłada, że bajt przed znalezionym `\n` istnieje. Gdy parser wchodzi
+  w stan `ARRAY_LEN_S`/`PARSE_ARG_S` z `small_len_ == 0`, a kolejna porcja bufora zaczyna się od
+  `\n`, `memchr` zwraca `pos == s`, więc `pos[-1]` czyta bajt spoza dostarczonego zakresu.
+  Normalnie zwraca to `BAD_ARRAYLEN`; jeśli bajt przed buforem to `'\r'`, warunek przechodzi,
+  a `size_t(pos - 1 - s)` zawija się do `SIZE_MAX` i `absl::SimpleAtoi` dostaje ogromny
+  `string_view` → odczyt poza buforem/crash.
+- **Trigger:** pofragmentowane wejście `"*"` + `"\n"` lub `"$"` + `"\n"` (pierwszy bajt
+  konsumowany w pierwszym `Parse`, drugi wywołanie zaczyna się od `\n`).
+- **Fix:** wymagać co najmniej dwóch bajtów w linii: `if (pos == s || pos[-1] != '\r') return
+  {BAD_ARRAYLEN, consumed};`.
+- **Weryfikacja:** test w `src/facade/resp_srv_parser_test.cc` dla `"*\n"` i `"$\n"` dzielonych
+  między wywołania `Parse`, pod ASAN.
+
+### P1-5. Segmentacja wejścia zmienia framing RESP/inline (protocol differential / smuggling)
+
+- **Plik:** `src/facade/resp_srv_parser.cc:152-163` (i konsument `:25-39`)
+- **Root cause:** `ParseInline` dla bufora kończącego się samymi białymi znakami bez argumentów
+  ustawia `state_ = CMD_COMPLETE_S`, mimo że nie widziano `\n`. Następne wywołanie w stanie
+  `CMD_COMPLETE_S` ponownie wykrywa protokół z `str[0]`. Strumień `" *1\r\n$4\r\nPING\r\n"`:
+  w jednym buforze to inline `["*1","$4","PING"]`, a podzielony po pierwszej spacji drugi kawałek
+  zaczyna się od `*` i jest parsowany jako multibulk `["PING"]`.
+- **Trigger / impact:** zależny od segmentacji TCP parser desync; proxy/WAF-y składające lub
+  inspekcjonujące linie inaczej mogą zostać obejście → command smuggling / różna interpretacja
+  poleceń.
+- **Fix:** nie ustawiać `CMD_COMPLETE_S` dla samego whitespace bez `\n`; zostać w `INLINE_S`
+  i akumulować do `\n`.
+- **Weryfikacja:** test w `resp_srv_parser_test.cc` porównujący parse one-shot vs split dla
+  powyższego strumienia (identyczne argumenty albo identyczny błąd).
+
+### P2-6. Eager rezerwacja tablicy w `ConsumeArrayLen` – amplifikacja pamięci
+
+- **Pliki:** `src/facade/resp_srv_parser.cc:224-245` (linia 244),
+  `src/common/backed_args.h:38-41,95-106`
+- **Root cause:** `args->Reserve(len, 0)` rezerwuje `len` slotów `offsets_` od razu po nagłówku
+  `*N`, zanim przyjdą argumenty; `len` może wynosić do `max_arr_len_` (domyślnie 65536).
+  `clear()` nie zwalnia pojemności, a `MaybeShrink()` zmniejsza `offsets_` tylko gdy `storage_`
+  jest duże.
+- **Trigger:** `*65536\r\n` (9 bajtów) → ~256 KiB `offsets_` na połączenie, utrzymywane przez
+  cały czas życia połączenia; przy wielu połączeniach zdalna amplifikacja pamięci. Przy podniesionym
+  `--max_multi_bulk_len` jeden nagłówek może zażądać wielogigabajtowej rezerwacji.
+- **Fix:** rezerwować mały ograniczony initial (np. `min<uint64_t>(len, 1024)`) i dogrywać
+  przyrostowo, lub ograniczyć rezerwację limitem pamięci.
+- **Weryfikacja:** test `HugeArrayNoEagerAlloc` w `resp_srv_parser_test.cc` (`*65536\r\n`,
+  `args_.HeapMemory() < 64 KiB`).
+
+### P2-7. Memcached: niezakończona linia buforuje ~16 MiB na połączenie, pojemność nie jest zwalniana
+
+- **Pliki:** `src/facade/memcache_parser.cc:364-375,404`, `src/facade/memcache_parser.h:126-133`
+- **Root cause:** limit częściowej linii to `max_args_ * (kMaxKeyLen + 1)`; przy domyślnym
+  `max_multi_bulk_len = 65536` daje ~16.4 MiB na połączenie. `tmp_buf_.append(str)` rośnie do
+  tego rozmiaru, a `clear()`/`Reset()` tylko zerują rozmiar, zachowując pojemność.
+- **Trigger:** połączenie wysyła `"get "` + znaki bez `\n` tuż pod limitem; parser zwraca
+  `INPUT_PENDING` i trzyma ~16 MiB bezterminowo; wiele połączeń → wyczerpanie pamięci.
+- **Fix:** znacznie mniejszy limit długości linii (lub bezpośredni limit `tmp_buf_`) oraz
+  zwalnianie/zmniejszanie `tmp_buf_` po przekroczeniu progu.
+- **Weryfikacja:** test w `memcache_parser_test.cc` z bardzo długą niezakończoną linią; oczekiwany
+  `LINE_TOO_LONG` przy ograniczonym rozmiarze i ograniczone `UsedMemory()` po reset.
+
+### P2-8. Przepełnienie `value_len + 2` (uint32) w parserze Memcache przy `--max_bulk_len=UINT32_MAX`
+
+- **Pliki:** `src/facade/memcache_parser.cc:427-433,439-447`, `src/facade/memcache_parser.h:145`
+- **Root cause:** `val_len_to_read_` jest `uint32_t`, a oba store'y przypisują `value_len + 2`
+  bez sprawdzenia przepełnienia; `value_len` (uint32) może wynosić do `max_value_len_`
+  (`min(max_bulk_len, UINT32_MAX)`). Przy `--max_bulk_len=4294967295` i `value_len=4294967294`
+  `val_len_to_read_` zawija się do 0 (lub 4294967295 → 1).
+- **Trigger (wymaga niestandardowego `--max_bulk_len=4294967295`):** `set k 0 0 4294967294\r\n`
+  + dane; parser uznaje nagłówek za kompletny bez wartości i parsuje dalsze bajty jako kolejne
+  komendy → desync/smuggling i błędne wartości.
+- **Fix:** `uint64_t` dla `val_len_to_read_` lub odrzucenie `value_len > UINT32_MAX - 2`.
+- **Weryfikacja:** test jednostkowy `MemcacheParser(UINT32_MAX, ...)` z nagłówkiem powyżej;
+  oczekiwany `BAD_INT`/`PARSE_ERROR`.
+
+### P3 (aneks A)
+
+- **Brak walidacji znaków klucza Memcached** – `src/facade/memcache_parser.cc:157,174,239,423`:
+  sprawdzana jest tylko długość ≤250; znaki `\r`, `\t`, `NUL` są akceptowane w kluczach
+  (`set a\rb ...`, `get a\0b`), co przy odpowiedziach echo-klucza może łamać line-oriented
+  klientów/proxy. Fix: walidacja zakresu bajtów klucza (np. `0x21..0x7e`).
+- **Domyślne limity `RESPParser` praktycznie nieskończone** – `src/facade/resp_parser.h:89-94`,
+  `resp_parser.cc:48-70`: `max_array_len=UINT32_MAX`, `max_bulk_len=UINT64_MAX`,
+  `max_depth=UINT32_MAX`; konstruktor domyślny/`Reset()` instalują je w hiredis. Ścieżki
+  produkcyjne nadpisują je flagami, ale każde użycie domyślnego konstruktora nie ma limitów.
+  Fix: konserwatywne wartości domyślne + jawne opt-in dla unlimited.
+
+**Optymalizacje parserów (aneks A):** unikać kopiowania i ponownego skanowania
+`tmp_buf_` w `MemcacheParser::Parse` (parser inkrementalny / zwalnianie pojemności);
+`ParseLen` mógłby parsować cyfry inkrementalnie zamiast kopiować fragmenty do `small_buf_`;
+`ParseInline` kopiuje tokeny do `buf_stash_` i potem do `PushArg` (przenieść bezpośrednio);
+`MaybeShrink()`/`BackedArguments::MaybeShrink()` `shrink_to_fit()` po każdym większym poleceniu
+powoduje realokacje – użyć histerezy; `ParseMeta` dekoduje base64 do `std::string blob` i kopiuje
+do `BackedArguments` – dekodować od razu do docelowego bufora.
 
 ---
 
