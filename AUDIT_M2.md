@@ -262,3 +262,39 @@ Agent #7 przeanalizował całe `transaction.*`, `engine_shard.*`, `engine_shard_
 - **Test:** symulacja długo preemptującego callbacku i weryfikacja postępu expiry/eviction.
 
 **Obszary agenta #7 nieprzejrzane do końca:** `db_slice.cc:1800-2508` (`DeleteExpiredStep`, `FreeMemWithEvictionStepAtomic`, `TrackKeys`/`TrimTrackingTable`, sampling) — do dalszego audytu.
+
+---
+
+## Addendum po deadline (agent #1 — core containers, wynik częściowy zgłoszony 20:39 UTC)
+
+Agent #1 przeczytał w całości `src/core/dense_set.{h,cc}`, `src/core/qlist.cc`, wrappery `detail/listpack*` oraz `src/core/glob_matcher.cc` (pierwsze ~120 linii). Nie zdążył: `compact_object.*`, `small_string.*`, `sds_utils.*`, `string_map/set.*`, `oah_*`, `bptree*`, `sorted_map.*`, `score_map.*`, `ptr_vector.h`, `flatbuffers.h`, `extent_tree.*`, `dash*`. W przejrzanych fragmentach brak potwierdzonych P0/P1; dwa P2:
+
+### M2-21 [P2 — latentny, obecnie nieosiągalny zdalnie] Null deref + underflow w `QList::Erase(long start, unsigned count)`
+- **Plik:** `src/core/qlist.cc:1618-1639`.
+- **Przyczyna:** brak walidacji `start` względem `count_`:
+  ```cpp
+  if (start >= 0 && extent > (count_ - start)) {
+    extent = count_ - start;   // dla start > count_ wynik ujemny -> konwersja do unsigned = ogromne extent
+  } else if (start < 0 && extent > (unsigned long)(-start)) {
+    extent = -start;
+  }
+  Iterator it = GetIterator(start);  // dla start poisza count_ lub start < -count_ zwraca {}
+  Node* node = it.current_;          // nullptr
+  while (extent) { Node* next = node->next; ... }  // NULL deref
+  ```
+- **Trigger (obecnie):** brak — jedyny caller to `ListWrapper::Erase` (`src/server/list_family.cc:306-308`) z `OpTrim` (`list_family.cc:835-836`), który normalizuje zakresy tak, że `ltrim ∈ [0, llen]`, `rtrim ≤ llen - ltrim - 1`. Ryzyko: każdy przyszły caller/refaktor `OpTrim` natychmiast daje segfault.
+- **Wpływ:** crash (segfault) / DCHECK w debug.
+- **Pewność:** wysoka co do defektu; wysoka co do braku obecnej ścieżki (grep po `src/`).
+- **Fix:** na wejściu: `if (start < 0) start += count_; if (start < 0 || start >= (long)count_) return false;`, liczyć `extent` w `uint64_t` po walidacji, dodać `if (!node) return false;`.
+- **Test:** `src/core/qlist_test.cc`: `QList ql; ql.Push("a", HEAD); ql.Erase(5, 1); ql.Erase(-5, 1);` — brak crasha, lista niezmieniona.
+
+### M2-22 [P2 — hardening] `DenseSet::Shrink` nie weryfikuje precondition `new_size >= size_`
+- **Plik:** `src/core/dense_set.cc:427-443` (kontrakt w `dense_set.h:253-256`: „new_size must be >= current number of elements").
+- **Przyczyna:** w kodzie są tylko `DCHECK` na power-of-two, `kMinSize` i `< entries_.size()`; brak `DCHECK_GE(new_size, size_)`. Dla `new_size < size_` `ShrinkBucket` wrzuca elementy do `new_bid` bezpośrednio w `entries_.begin() + new_bid`, tworząc nadmiarowe łańcuchy i łamiąc niezmienniki displacement/`FindEmptyAround`.
+- **Trigger:** wymaga callera z `new_size < size_` — osiągalność niezweryfikowana w tej iteracji.
+- **Wpływ:** potencjalna korupcja tablicy/łańcuchów przy błędnym użyciu API.
+- **Pewność:** średnia (defekt kontraktu potwierdzony, osiągalność niezweryfikowana).
+- **Fix:** `DCHECK_GE(new_size, size_);` + w release `if (new_size < size_) { Reserve(size_); return; }`.
+- **Test:** `src/core/dense_set_test.cc` — `Shrink` poniżej liczby elementów.
+
+Pozostałe przejrzane fragmenty (`DenseSet` TTL/probing/grow-shrink/iteratory/Scan, `QList` Push/Pop/Insert/Replace/SplitNode/kompresja LZF/ZSTD, `glob_matcher`) — bez potwierdzonych błędów.
