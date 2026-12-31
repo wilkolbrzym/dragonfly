@@ -199,3 +199,66 @@ Silniejsze obszary (dziesiątkowe radzenie sobie z walidacją) odnotowano w sekc
 - Z powodu braku builda/helio/third_party **żaden test nie został uruchomiony** w tym oknie. Wszystkie znaleziska są potwierdzone statycznie (kod + calling path + walidatory); przy każdym wskazano konkretny plik testów, w którym istnieje już pokrycie danego obszaru, oraz test regresyjny do dodania.
 - Rekomendowana kolejność napraw: M2-01/M2-02 (alokacje BF — proste limity, wysokie ryzyko), M2-03 (głębokość JSON), M2-04 (CMS overflow), M2-12 (MOVE/RENAME OOM), następnie M2-05…M2-13.
 - Po naprawach należy uruchomić: `ctest -V -L DFLY` oraz testy `src/server/bloom_family_test.cc`, `cms_family_test.cc`, `json_family_test.cc`, `json_family_memory_test.cc`, `generic_family_test.cc`, `server_family_test.cc` (lub odpowiednie cele ninja) i testy w ASAN/UBSAN (`WITH_ASAN=ON/WITH_USAN=ON`).
+
+---
+
+## Uzupełnienie (agent #7 — `db_slice`/`engine_shard`/`transaction`/`blocking_controller`, raport częściowy z 20:33 UTC)
+
+Agent #7 przeanalizował całe `transaction.*`, `engine_shard.*`, `engine_shard_set.*`, `blocking_controller.cc`, `namespaces.cc`, `sharding.cc`, `string_stats.cc`, `tx_base.*`, `multi_command_squasher.cc`, `db_slice.cc:1-1800` i `db_slice.h` (nie zdążył: `db_slice.cc:1800-2508` — `DeleteExpiredStep`, eviction helpers, tracking/sampling).
+
+### M2-14 [P1/P2, pewność średnia] Re-entrantna modyfikacja `awakened_keys`/`awakened_indices_` w `NotifyPendingAtomic`
+- **Plik:** `src/server/blocking_controller.cc:189-212` (`NotifyPendingAtomic`), `:242-254` (`Awaken`), `:109-116` (`AddAwakeEvent`); re-entrantne wywołanie: `src/server/db_slice.cc:1033-1035` (`DelAtomic` → `bc->Awaken` dla `OBJ_STREAM`).
+- **Przyczyna:** iteracja `for (DbIndex index : awakened_indices_)` i `for (string_view key : wt.awakened_keys)` woła `NotifyWatchQueue` → `wi.key_ready_checker(...)`, który może wywołać `FindReadOnly`→`TryExpire`→`DelAtomic`→`bc->Awaken(...)`→`awakened_keys.insert(...)` (i `awakened_indices_.insert(...)`) na tym samym `DbWatchTable`/`BlockingController`. Rehash `absl::flat_hash_set` unieważnia iteratory, a `string_view key` (dla SSO wskazuje wnętrze slotu) staje się wiszący. Dodatkowo `awakened_keys.clear()` po pętli może zgubić nowe zdarzenie.
+- **Trigger:** zablokowany `XREAD`/`XREADGROUP` na wygasłym kluczu-stream (watch queue `SUSPENDED`) + inny klucz w tym samym DB wybudzany przez `NotifyPendingAtomic` (np. `LPUSH` na listę blokowaną przez `BLPOP`).
+- **Wpływ:** UB/crash lub uszkodzenie sterty; możliwe zgubione wybudzenie (deadlock klienta blokującego).
+- **Weryfikacja:** kod `NotifyPendingAtomic`/`Awaken`/`DelAtomic`/`TryExpire` sprawdzony; nie zweryfikowano czy `KeyReadyChecker` w `stream_family.cc`/`list_family.cc` faktycznie robi lookup z `TryExpire` na wygasłym kluczu — stąd pewność średnia.
+- **Fix:** zebrać snapshot kluczy/indeksów przed iteracją lub kolejkować nowe `Awaken` do lokalnego wektora i scalać po pętli; analogicznie chronić `awakened_indices_`.
+- **Test:** test jednostkowy `BlockingController` z dwoma watch queues w jednym DB: w trakcie `NotifyPendingAtomic` checker wygasza stream (`DelAtomic`) i dodaje nowy awakened key; sprawdzić brak ASAN/UBSAN i poprawne wybudzenie obu klientów.
+
+### M2-15 [P2, pewność wysoka] `EnableShard(sid)` ustawia `ACTIVE` na `shard_data_[0]` zamiast `shard_data_[sid]`
+- **Plik:** `src/server/transaction.cc:1083-1088`; wywołanie `PrepareSingleSquash` (`transaction.cc:587-601`).
+- **Przyczyna:** `shard_data_.resize(NeedsFullShardData() ? shard_set->size() : 1); shard_data_.front().local_mask |= ACTIVE;` — `front()` to shard 0 tylko w układzie jednokomórkowym; dla `NeedsFullShardData()==true` i `sid != 0` ustawia `ACTIVE` na złym shardzie.
+- **Trigger:** single-shard `EVAL`/`EVALSHA` z kluczami na shardzie `sid != 0`.
+- **Wpływ:** dziś głównie naruszenie niezmiennika (maskowane `unique_shard_cnt_ == 1`); przyszłe użycie `IterateShards` z `unique_shard_cnt_ > 1` wysłałoby hop na zły shard / DCHECK.
+- **Fix:** `shard_data_[NeedsFullShardData() ? sid : 0].local_mask |= ACTIVE;`.
+- **Test:** `Transaction::PrepareSingleSquash` z `sid = 1` (≥2 shardy) i asercja, że `shard_data_[0]` nie ma `ACTIVE`.
+
+### M2-16 [P2, pewność wysoka] Lazy lock registration dla transakcji GLOBAL w `ScheduleInShard`
+- **Plik:** `src/server/transaction.cc:1246-1260` (`ScheduleInShard`), `:653-660` (`RunInShard`), `:533` (`MultiSwitchCmd`).
+- **Przyczyna:** gdy na shardzie trwa preemptowany callback transakcji globalnej (`running_tx_ != nullptr`), nowa transakcja w `ScheduleInShard` wykonuje `db_slice.Acquire(running->LockMode(), running->GetLockArgs(...))` i ustawia `KEYLOCK_ACQUIRED` bez sprawdzenia `running->IsGlobal()`. Dla GLOBAL `GetLockArgs` ma puste `fps`, więc brak realnych locków, ale flaga `KEYLOCK_ACQUIRED` zostaje na stałe (gałąź `IsGlobal()` w `RunInShard` jej nie czyści i nie robi `Release`).
+- **Trigger:** preempcja callbacku globalnej transakcji (np. `FLUSHALL`/`SAVE` z tiered/journal backpressure) + równoległy dispatch transakcji kluczowej na tym shardzie.
+- **Wpływ:** naruszenie niezmiennika; latentny wyciek locków, jeśli globalna transakcja kiedykolwiek będzie miała niepuste `kv_fp_` (dziś maskowane pustymi `fps`).
+- **Fix:** w bloku `running != nullptr` pominąć `IsGlobal()`; dodać asercję.
+- **Test:** test z preemptującym globalnym callbackiem i drugą transakcją na tym shardzie; asercja `KEYLOCK_ACQUIRED == 0` i pustych `trans_locks`.
+
+### M2-17 [P2/OPT, pewność średnia] `MultiCommandSquasher::SquashedHopCb` prefetchuje z `GetDefaultNamespace()` zamiast `cntx_->ns`
+- **Plik:** `src/server/multi_command_squasher.cc:233-236`.
+- **Wpływ:** w non-default namespace prefetch czyta zły `PrimeTable` (lub `nullptr` — safe-check); regresja wydajności, nie poprawności.
+- **Fix:** `cntx_->ns->GetDbSlice(es->shard_id()).GetDBTable(...)`.
+- **Test:** pipeline/MULTI w non-default namespace; weryfikacja prefetchu właściwej tabeli.
+
+### M2-18 [P2, pewność średnia] `CalculateEvictionBytes`: underflow/overflow w obliczeniach RSS eviction
+- **Plik:** `src/server/engine_shard.cc:961-975`, `:1004-1028`.
+- **Przyczyna:** `std::min(global_used_rss_memory - eviction_state_.acc_deleted_bytes_during_eviction * shards_count, limit)` — ochrona to tylko `LOG_IF(DFATAL)` (w release ERROR), więc przy `acc * shards_count > global_used_rss_memory` (wahania RSS/wyścig między shardami) wynik zawija się; `min(..., limit)` daje `limit` i shard wymusza dodatkową evicję o `threshold` w każdym heartbeacie. Możliwa też utrata precyzji/przepełnienie `limit * (1. - threshold)` (double→size_t).
+- **Trigger:** `--enable_heartbeat_rss_eviction` przy RSS blisko limitu i serii dużych `SET`/evict na wielu shardach.
+- **Wpływ:** nadmierna evicja/wahania rozmiaru danych, log „RSS eviction underflow"; nie uszkodzenie danych.
+- **Fix:** jawnie obsłużyć underflow (`global > acc*shards ? global - acc*shards : 0`), użyć `__int128`/`uint64_t` dla iloczynu i arytmetyki całkowitej zamiast `double`.
+- **Test:** test z wstrzykniętym `acc_deleted_bytes_during_eviction > global_rss / shards` — brak dodatkowego celu evicji, brak underflow.
+
+### M2-19 [P2, pewność średnia] `DeleteExpiredStats::deleted_bytes` ma `uint32_t` — przepełnienie przy dużych wygasłych wartościach
+- **Plik:** `src/server/db_slice.h:554-558`, akumulacja `src/server/db_slice.cc:1837` (`result.deleted_bytes += bytes;`), użycie `src/server/engine_shard.cc:885-911`.
+- **Przyczyna:** suma rozmiarów usuwanych wartości w jednym `DeleteExpiredStep` może przekroczyć 4 GiB (np. ~1400 elementów × 4 MB) → zawinięcie; `eviction_goal -= min(eviction_goal, size_t(stats.deleted_bytes))` i `total_heartbeat_expired_bytes` są zaniżone, heartbeat nie obniża celu evicji mimo zwolnienia pamięci.
+- **Trigger:** dużo wygasłych kluczy z wielomegabajtowymi wartościami i włączony heartbeat expiry/eviction przy `maxmemory`.
+- **Wpływ:** niedoszacowanie zwolnionej pamięci → zbyt mała evicja / przekłamane statystyki.
+- **Fix:** zmienić typ na `uint64_t`/`size_t`.
+- **Test:** test `DeleteExpiredStep` z kluczami o łącznym rozmiarze >4 GiB lub test typu/akumulacji; asercja `deleted_bytes ==` suma.
+
+### M2-20 [P2/design, pewność wysoka] Heartbeat expiry/eviction wstrzymany przez dowolny `running_tx_` lub `IsJournalAppendBlocked()`
+- **Plik:** `src/server/engine_shard.cc:799-827`.
+- **Przyczyna:** `Heartbeat()` robi wczesny `return` gdy `db_slice.IsJournalAppendBlocked() || !can_acquire_global_lock || running_tx_ != nullptr`; komentarz przyznaje, że „this stalls the heartbeat for as long as callbacks keep getting suspended". Długie preempcje (journal backpressure, tiered read, snapshot wait) lub ciągłe krótkie preempcje blokują ekspirację, evicję, `TrimTrackingTable` i `tiered_storage_->Heartbeat()` na shardzie.
+- **Trigger:** obciążenie z zawieszonymi callbackami lub wysokie pipeline z preempcjami przy `maxmemory` i wygasających kluczach.
+- **Wpływ:** rosnące zużycie pamięci → OOM/reject; brak usuwania wygasłych kluczy; potencjalnie DoS.
+- **Fix:** zamiast pomijać cały heartbeat rejestrować locki zawieszonej transakcji (jak w `ScheduleInShard`) lub wykonywać ekspirację w bezpiecznym punkcie po conclude.
+- **Test:** symulacja długo preemptującego callbacku i weryfikacja postępu expiry/eviction.
+
+**Obszary agenta #7 nieprzejrzane do końca:** `db_slice.cc:1800-2508` (`DeleteExpiredStep`, `FreeMemWithEvictionStepAtomic`, `TrackKeys`/`TrimTrackingTable`, sampling) — do dalszego audytu.
