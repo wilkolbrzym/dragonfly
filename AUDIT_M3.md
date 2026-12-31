@@ -21,11 +21,12 @@
 ## Podsumowanie
 
 - **P0:** brak potwierdzonych.
-- **P1:** 5 pozycji (HTTP `/api` auth/ACL + dostęp do komend administracyjnych; deadlock `CONFIG SET`
-  pod globalnym mutexem; runtime downgrade TLS przez `CONFIG SET tls false`; OOB read w `ParseLen`;
-  segmentacyjny desync parsera RESP/inline).
-- **P2:** 8 pozycji (w tym 3 z aneksu A – parsery RESP/Memcached).
-- **P3 / optymalizacje:** 8 pozycji (w tym 3 z aneksu A + lista optymalizacji parserów).
+- **P1:** 9 pozycji (HTTP `/api` auth/ACL + komendy administracyjne; deadlock `CONFIG SET`;
+  runtime downgrade TLS; OOB read w `ParseLen`; segmentacyjny desync parsera RESP/inline;
+  TLS client bez weryfikacji certyfikatu/hostname; `ok_backend` ignoruje `--bind`;
+  TOCTOU stanu LOADING w `main_service`; `req_auth` cache'owany przy tworzeniu połączenia).
+- **P2:** 15 pozycji (w tym aneksy A–C: parsery, listener/TLS, dispatch/main_service).
+- **P3 / optymalizacje:** liczne (w aneksach A–C; każdorazowo z file:line).
 
 ---
 
@@ -299,6 +300,145 @@
 `MaybeShrink()`/`BackedArguments::MaybeShrink()` `shrink_to_fit()` po każdym większym poleceniu
 powoduje realokacje – użyć histerezy; `ParseMeta` dekoduje base64 do `std::string blob` i kopiuje
 do `BackedArguments` – dekodować od razu do docelowego bufora.
+
+---
+
+## Aneks B – listener / TLS / transport (wyniki agenta 3)
+
+### P1-6. TLS client (`tls_replication`) nie weryfikuje certyfikatu serwera ani hostname → MITM replikacji
+
+- **Pliki:** `src/facade/tls_helpers.cc:96,113-123,138`; użycie `src/server/protocol_client.cc:120-149,216-220`
+- **Root cause:** `CreateSslCntx` startuje z `mask = SSL_VERIFY_NONE`; `SSL_VERIFY_PEER |
+  SSL_VERIFY_FAIL_IF_NO_PEER_CERT` ustawiane tylko gdy `tls_ca_cert_file`/`dir` są niepuste.
+  Rola `CLIENT` dostaje tę samą logikę, brak SNI (`SSL_set_tlsext_host_name`) i weryfikacji
+  hostname (`X509_VERIFY_PARAM_set1_host`). `ValidateClientTlsFlags()` nie wymaga CA.
+- **Trigger:** `--tls_replication` bez CA (dozwolona konfiguracja) lub CA podpisujące certyfikaty
+  innych hostów; atakujący w sieci przejmuje połączenie replikacji.
+- **Impact:** pełny MITM replikacji: podszycie się pod master, wstrzykiwanie komend, kradzież
+  `masterauth` i danych.
+- **Fix:** dla roli CLIENT wymagać CA (fail config), zawsze `SSL_VERIFY_PEER`, ustawić
+  `X509_VERIFY_PARAM_set1_host` na hostname mastera i wysyłać SNI; odrzucać certyfikaty IP-only
+  bez jawnej zgody.
+- **Weryfikacja:** replika z `tls_replication=yes`, certyfikat/klucz bez CA przez proxy z
+  self-signed cert: obecnie replikacja działa, po fixie błąd weryfikacji; test cert dla innego
+  hosta.
+
+### P1-7. `ok_backend` ignoruje `--bind` i słucha na wszystkich interfejsach bez auth
+
+- **Pliki:** `src/facade/ok_main.cc:50-52,694-695`
+- **Root cause:** `--bind` to jawny no-op ("always binds on all interfaces"); `RunEngine` woła
+  `acceptor->AddListener(port, ...)` bez adresu. Usługa daje nieuwierzytelnione `SET`/`GET`.
+- **Trigger:** `ok_backend --bind 127.0.0.1 --port 6379`; nasłuchuje na `0.0.0.0`/`::`.
+- **Impact:** obejście restrykcji operatora; zdalni klienci mogą czytać/pisać cały keyspace.
+- **Fix:** honorować `--bind` w `AddListener` lub odrzucić niepusty `--bind`/wymagać jawnego adresu.
+- **Weryfikacja:** `ss -ltn` po starcie; połączenie z innego hosta musi być odrzucone.
+
+### P2 (aneks B)
+
+- **`tls_session_caching=false` nie wyłącza cache'u sesji ani ticketów TLS 1.3**
+  (`tls_helpers.cc:35,146-151`): kod ustawia cache tylko w gałęzi `true`; OpenSSL domyślnie ma
+  `SSL_SESS_CACHE_SERVER` i 2 tickety TLS 1.3. Stolen ticket omija mTLS przy resumed handshake.
+  Fix: `else { SSL_CTX_set_session_cache_mode(OFF); SSL_CTX_set_num_tickets(0); SSL_OP_NO_TICKET; }`.
+- **`/metrics` nieuwierzytelnione na głównym porcie Redis domyślnie**
+  (`dragonfly_listener.cc:151-159`, `ok_main.cc:667-671`, `dragonfly_connection.cc:59`,
+  `main_service.cc:3166-3173`): `primary_port_http_enabled` domyślnie true, auth funktor
+  zawsze przepuszcza `/metrics` i `/healthz`. Unauthenticated metryki + amplifikacja przez
+  `HandleMetrics` (`AwaitFiberOnAll` z mutexem) na głównym porcie.
+- **`ok_backend`: UAF `OkService`/`pool_` przy shutdownie** (`ok_main.cc:673-707,667-671,769-770`):
+  `OkService` na stacku `RunEngine` ginie przed zniszczeniem `AcceptServer`/listenerów, a
+  callback `/metrics` i listener trzymają `this`.
+
+### P3 (aneks B)
+
+- `CreateSslCntx` nie sprawdza `SSL_CTX_new()`, przecieka `ctx` na ścieżkach błędów, nie woła
+  `SSL_CTX_check_private_key`; `DFLY_SSL_CHECK` robi `exit(17)` → `CONFIG SET tls true` z błędnym
+  `--tls_ciphers` zabija proces zamiast zwrócić błąd (`tls_helpers.cc:89-140`,
+  `server_family.cc:1808-1812`).
+- Przepełnienie `total + start` w `PickConnectionProactor` (`dragonfly_listener.cc:383-394`):
+  `--conn_io_thread_start=pool-1`, `--conn_io_threads≈2^32-1` → `res_id == pool_size` i OOB
+  (`total > pp->size() - start`).
+- `OnMaxConnectionsReached` pisze plaintext `-ERR max number of clients reached` do gniazda TLS
+  (`dragonfly_listener.cc:335-338`) → protocol confusion.
+- Haki pamięci OpenSSL: ignorowany wynik `CRYPTO_set_mem_functions`, brak guardu NULL w
+  free/realloc, `OPENSSL_cleanup()` w refcount listenerów nie liczący `SSL_CTX` klienta replikacji
+  (`dragonfly_listener.cc:104-170`).
+- `ParsedArgs::WrapperBacked::Tail` bez bounds-check; `size()` może underflow'ować
+  (`facade_types.h:69-79,140-149`).
+- `GetSocketInfo` ignoruje błąd `inet_ntop` → niezinicjalizowane bufory w reply
+  (`socket_utils.cc:63-79`).
+- `ok_backend` `SET` ignoruje opcje `EX/NX/XX` (`ok_main.cc:268-277,291-299,404-413`).
+
+## Aneks C – main_service / dispatch / command_registry (wyniki agenta 4)
+
+### P1-8. TOCTOU licznika `loading_state_counter_` vs `global_state_`
+
+- **Pliki:** `src/server/main_service.cc:3094-3119`, `3132-3153`
+- **Root cause:** `SwitchState(ACTIVE, LOADING)` zwalnia `mu_`, zanim `RequestLoadingState`
+  ponownie weźmie lock i zwiększy `loading_state_counter_`. Równoległy `RemoveLoadingState` może
+  zbić licznik do 0, zrobić `SwitchState` na ACTIVE, a potem `RequestLoadingState` zwiększy
+  licznik do 1 i zwróci `true` przy `global_state_ == ACTIVE`.
+- **Trigger / impact:** nakładające się ścieżki load/save (np. `EnterExclusiveLoading` vs
+  `RemoveLoadingState`); nowa operacja ładująca sądzi, że jest LOADING, a serwer obsługuje
+  komendy w ACTIVE → naruszenie niezmienników, data race na db/loaderze.
+- **Fix:** przejście stanu i inkrement licznika w jednej sekcji pod `mu_`.
+- **Weryfikacja:** stress dwóch proactorów `RequestLoadingState`/`RemoveLoadingState`; asercja
+  `(state == LOADING) == (counter > 0)` pod TSAN.
+
+### P1-9. `req_auth` cache'owany tylko przy tworzeniu połączenia — zmiany `requirepass`/ACL nie wymuszają auth na istniejących połączeniach
+
+- **Pliki:** `src/server/main_service.cc:1946-1976` (`CreateContext`), `2052-2064` (`Reset`),
+  egzekwowanie `1428-1432`
+- **Root cause:** `res->req_auth = DefaultUserRequiresAuth(cred)` to snapshot stanu użytkownika
+  `default` z chwili tworzenia połączenia. Połączenie utworzone gdy default ma `nopass` ma
+  `req_auth=false` na zawsze (do reconnectu/`RESET`), a poświadczenia są snapshotowane w ACL.
+- **Trigger / impact:** start bez hasła → klient się łączy → admin `CONFIG SET requirepass ...`
+  lub `ACL SETUSER default >pass`; stare połączenie dalej wykonuje komendy bez auth (do momentu
+  rozłączenia). Obejście nowo włączonego auth.
+- **Fix:** sprawdzać wymóg auth dynamicznie w `VerifyCommandState` albo aktualizować
+  `req_auth`/credentials wszystkich połączeń przy zmianie hasła/ACL (jak `IsAuthExpired`).
+- **Weryfikacja:** połączenie bez hasła, `CONFIG SET requirepass secret`, na starym połączeniu
+  `GET` musi zwrócić `-NOAUTH` (obecnie przechodzi).
+
+### P2 (aneks C)
+
+- **Aliasy komend obejmują `--restricted_commands`** (`command_registry.cc:239-261,359-377`,
+  `main_service.cc:1374`): `CommandId::Clone` nie kopiuje `restricted_`, a aliasy w `Init` nie
+  przechodzą przez filtr; `--restricted_commands=FLUSHALL --command_alias=FLUSH=FLUSHALL` da się
+  wykonać z nieuprzywilejowanego portu. Dodatkowo alias może kolidować z istniejącą komendą.
+  Fix: kopiować/egzekwować `restricted_` przy aliasach, odrzucać kolizje.
+- **Nieograniczony wzrost pamięci kolejki MULTI** (`main_service.cc:864-882,2069-2076`):
+  `exec_info.body` rośnie bez limitu bajtów/liczby komend (TODO w kodzie); klient może trzymać
+  duże argumenty do EXEC/DISCARD. Fix: limit per połączenie i błąd po przekroczeniu.
+- **`version_monitor`: niezaufana odpowiedź HTTP bez limitu rozmiaru/timeoutów + `std::regex`**
+  (`version_monitor.cc:37-50,52-107,257-262`): `response<string_body>` może rosnąć bez limitu,
+  tylko connect timeout 2s, brak read/send timeoutu; `std::regex_match` na danych z sieci (w
+  dodatku wbrew AGENTS.md – ryzyko stack overflow na fiberze). Impact: memory/stack exhaustion lub
+  hang shutdownu.
+- **Globalny mutex `mu_` na ścieżce nieznanych komend bez auth** (`main_service.cc:1930-1939,1546`):
+  `ReportUnknownCmd` bierze procesowy `fb2::Mutex mu_` (współdzielony ze `SwitchState`/`Shutdown`)
+  i trzyma go przez budowę `ErrorReply`; flood nieznanych komend serializuje proactory. Off-by-one:
+  `size() <= kMaxUknownCommands` wpuszcza 65 wpisów przy limicie 64. Fix: shardowany/thread-local
+  licznik, krótki lock, reply poza lockiem.
+
+### P3 / optymalizacje (aneks C)
+
+- **Wyścig reset/record histogramu latencji dla aliasów** (`command_registry.cc:252-259,330-347`,
+  `server_family.cc:3289`): aliasy dzielą wskaźnik `latency_histogram_`; `CONFIG RESETSTAT` robi
+  nieatomowy `hdr_reset` na jednym wątku, gdy inne nagrywają `hdr_record_value_atomic`.
+- **`CONFIG SET slowlog-max-len` bez górnego limitu** (`slowlog.cc:15-17`,
+  `server_family.cc:1795`): `4294967295` → próba alokacji setek GB (`bad_alloc`).
+- **Wyciek wrażliwych argumentów do MONITOR/SLOWLOG** (`main_service.cc:299-320,635-668,671-688`,
+  `command_registry.cc:281-298`, `slowlog.cc:35`): `NonSecretArgCount` nie ukrywa EVAL KEYS/ARGV ani
+  `MIGRATE ... AUTH <pass>`; `FailedCommandToString` może przekroczyć limit 256 B przez
+  `reason.substr(0, sep + 1)`.
+- **`TryEvalDelex` omija ACL/restricted-check dla `DELEX`** (`main_service.cc:2388-2435,2425`):
+  autoryzuje GET/DEL, ale wywołuje wewnętrzne `DELEX` bez `VerifyCommandState`.
+- **Hot-path optymalizacje:** `CommandRegistry::FindExtended` (`command_registry.cc:407-437`) robi
+  `uppercase` do heap `std::string` i `StrCat` na każdą komendę; `CommandCache::last_verb_`
+  realokuje string przy zmianach; `DispatchMonitor` buduje pełny sformatowany string dla każdej
+  komendy, gdy istnieje choć jeden monitor; `Command` introspection (`main_service.cc:2981-3075`)
+  alokuje wektory/`StrCat` per wywołanie (można cache'ować); `SlowLogShard` używa
+  `boost::circular_buffer` (kopie przy push); `ReportUnknownCmd` trzyma globalny mutex.
 
 ---
 
