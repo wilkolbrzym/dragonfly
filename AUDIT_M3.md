@@ -25,8 +25,8 @@
   runtime downgrade TLS; OOB read w `ParseLen`; segmentacyjny desync parsera RESP/inline;
   TLS client bez weryfikacji certyfikatu/hostname; `ok_backend` ignoruje `--bind`;
   TOCTOU stanu LOADING w `main_service`; `req_auth` cache'owany przy tworzeniu połączenia).
-- **P2:** 15 pozycji (w tym aneksy A–C: parsery, listener/TLS, dispatch/main_service).
-- **P3 / optymalizacje:** liczne (w aneksach A–C; każdorazowo z file:line).
+- **P2:** 27 pozycji (w tym aneksy A–D: parsery, listener/TLS, dispatch/main_service, common/parser).
+- **P3 / optymalizacje:** liczne (w aneksach A–D; każdorazowo z file:line).
 
 ---
 
@@ -439,6 +439,77 @@ do `BackedArguments` – dekodować od razu do docelowego bufora.
   komendy, gdy istnieje choć jeden monitor; `Command` introspection (`main_service.cc:2981-3075`)
   alokuje wektory/`StrCat` per wywołanie (można cache'ować); `SlowLogShard` używa
   `boost::circular_buffer` (kopie przy push); `ReportUnknownCmd` trzyma globalny mutex.
+
+---
+
+## Aneks D – common / cmd_arg_parser / parsed_command (wyniki agenta 7)
+
+### P1/P2 (latent) – `BackedArguments::Assign` ufa `len`, iteruje `begin..end` bez zgodności
+
+- **Plik:** `src/common/backed_args.h:165-172`
+- **Root cause:** `offsets_.resize(len)`, potem `offsets_[idx++] = total_size` dla każdego elementu
+  iteratora bez sprawdzenia, że `end - begin == len`. Gdy elementów > `len` → heap OOB write;
+  gdy mniej → pozostają zerowe/stale wpisy i `at()`/`elem_len()` błędnie interpretują dane.
+  Dodatkowo `total_size` (size_t) jest zawężane do `uint32_t` bez kontroli >4 GiB.
+- **Trigger:** wywołanie `Assign`/konstruktora z `len` różnym od liczby elementów (obecni
+  callersi w `debugcmd.cc:153`, `set_family.cc:357`, `journal/executor.cc:34` przekazują
+  `.size()`, ale API jest niezabezpieczone; np. `BackedArguments(I,I,size_t)` linia 32).
+- **Fix:** sprawdzić `idx >= len` (błąd), po pętli `resize(idx)` i walidować `total_size <= UINT32_MAX`.
+- **Weryfikacja:** test ASAN `BackedArguments(begin,end,len-1)` i `len+1`.
+
+### P2 (aneks D)
+
+- **`ParsedArgs::Tail` / `WrapperBacked::size()` underflow + niezaznaczone `at()`**
+  (`facade_types.h:139-161`, `backed_args.h:76-92`): `Tail(offset)` ustawia `index_ += offset`
+  bez clamp; `size()` zwraca `args_->size() - index_` → underflow do ogromnej wartości;
+  `at(i)` czyta `offsets_[index]` bez sprawdzenia. Fix: clamp/assert w `Tail`, bounds-check w `at`.
+  Test: `ParsedArgs(one_arg).Tail(2).size()` pod ASAN.
+- **`CmdArgParser::Range::operator[]` ignoruje `count_`** (`cmd_arg_parser.h:317-319,427-442`):
+  `Range` trzyma cały tail, nie przycięty do `count_`, więc `range[i]` dla `i >= size()`
+  sięga poza zadeklarowany zakres (albo OOB przez `at()`). Fix: przyciąć `args_` do `count_`
+  i dodać bounds-check/assert.
+- **`Range::operator ParsedArgs()` tylko `assert(count_ == args_.size())`**
+  (`cmd_arg_parser.h:327-331`): w release zwraca cały tail, ignorując `count_`.
+  Fix: zwracać przycięty zakres, nie polegać na asercie.
+- **Wyciek ramki korutyny w `ParsedCommand::SuspendedCommand::operator=(&&)`**
+  (`parsed_command.h:185-189`): nadpisuje `coro` bez zniszczenia poprzedniego uchwytu.
+  Trigger: `Resolve(blocker, coro)` gdy `reply_` już trzyma `SuspendedCommand`. Fix: destroy
+  obecnego `coro` przed assignem; test LSAN.
+- **Podwójne `SendReply()` wznawia wyczyszczoną korutynę (UB/crash)**
+  (`parsed_command.cc:112-129`, `parsed_command.h:150-160`): po pierwszym `SendReply` `coro`
+  jest puste, ale `CanReply()` nadal zwraca `blocker->IsCompleted()`, więc drugie wywołanie
+  przechodzi `DCHECK` w release i robi `coro.resume()` na pustym uchwycie. Fix: flaga `sent_`
+  lub wymóg niepustego `coro` w `SendReply`. Test: dwukrotny `SendReply()` pod UBSAN.
+- **Niezabezpieczony `std::get` w `RespExpr::GetBuf/GetVec`** (`resp_expr.h:51-57`):
+  brak sprawdzenia alternatywy → `std::bad_variant_access`/abort przy typie INT64/DOUBLE/NIL/BOOL
+  na ścieżce stringowej. Fix: `holds_alternative`/`DCHECK` lub optional.
+- **`DecodeToString` zakłada jednorazowy `DecodeChunk` i nie sprawdza null `ops`**
+  (`borrowed_string.h:160-168`): ignoruje zwrócone `{src_consumed, dec_written}`; obecna
+  implementacja ASCII konsumuje całość, ale kontrakt dopuszcza częściowe dekodowanie.
+  Fix: pętla po `src_consumed` + sprawdzenie `ops != nullptr`.
+- **`BackedArguments::Front()` bez guardu pustego zbioru** (`backed_args.h:60-62`):
+  na pustym obiekcie `offsets_[0]` OOB i możliwy `string_view{nullptr, SIZE_MAX}`.
+  Fix: `assert(!empty())`/zwrócić `{}`; test ASAN.
+- **`StringOrView::FromView` przechowuje nieposiadany `string_view` z płytką kopią**
+  (`string_or_view.h:21-31`): ryzyko dangling view, gdy źródłowy string umrze.
+  Fix: usunąć/ograniczyć `FromView` dla rvalue, dokumentować lifetime.
+
+### P3 (aneks D)
+
+- `BackedArguments` zawężenie offsets/długości do `uint32_t` bez kontroli >4 GiB
+  (`backed_args.h:76-79,113-118,165-187`) — przy aggregate >4 GiB zawijanie offsets;
+  protokół zwykle ogranicza rozmiar, ale brak jawnego guardu.
+- `NextRange` mnożenie `count * group`, `Skip`/`Peek`/`HasAtLeast` dodawanie bez kontroli
+  przepełnienia (`cmd_arg_parser.h:429-441,541-548,359-361,589-591`).
+- `BorrowedString` ignoruje parametr `decoded_size` (`borrowed_string.h:32-35`).
+- `dtoa.cc:26-45`: brak parametru rozmiaru dest; pętla `significand % 10 == 0` zakłada
+  niezerowy significand (obecnie unreachable przez guard, fragile).
+- `ArgRange::operator[]` bez bounds-check (`arg_range.h:59-61`).
+- `RespExpr::UsedMemory()` zwraca 0 (nie liczy `Vec*`); `operator<<` w `namespace std`
+  (`resp_expr.h:64-66,80-85`) — UB wg standardu (hardening).
+- **Optymalizacje:** `BackedArguments::Assign` robi `shrink_to_fit` przy każdym większym
+  poleceniu (realokacje); `ExtendLastArg` przy `cap*2 < total` rośnie geometrycznie zamiast
+  rezerwować znane `total`; `Range` mógłby nie przechowywać całego tail.
 
 ---
 
