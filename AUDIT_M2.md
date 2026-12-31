@@ -338,3 +338,58 @@ Agent #5 przeczytał cały `list_family.cc` i `container_utils.{cc,h}` oraz wybr
 **Ustalenia odrzucone po weryfikacji maszyny 2:** zgłoszony przez agenta #5 brak `post_updater.Run()` w `OpMoveSingleShard`/`OpSet` **nie jest błędem** — `DbSlice::AutoUpdater::~AutoUpdater()` (`src/server/db_slice.cc:616-618`) wywołuje `Run()` automatycznie (sprawdzone). Podobnie `CmdLPos` na `KEY_NOTFOUND` polega na domyślnie pustym `std::vector` w `OpResult` — działa poprawnie, jedynie ryzyko utrzymaniowe.
 
 Sprawdzone bez zastrzeżeń: `container_utils` (`IterateList`/`IterateSortedSet`/`IterateSet`/`IterateMap`, `FindFirstNonEmpty`, `RunCbOnFirstNonEmptyBlocking`, `BPopPusher`), `ListPack::Pop/Push/At/Pos/Find/Remove`, `OpTrim`, `OpRange`, `OpPop` (klampowanie count), `SPOP`/`SRANDMEMBER` (fragmenty).
+
+---
+
+## Addendum po deadline (agenci #4 i #6 — string/bitops/memory oraz zset/stream/geo; wyniki częściowe, 20:48 UTC)
+
+**Finalny status pokrycia:** wszyscy 7 agentów zwrócili wyniki (częściowe); obszary nieprzejrzane oznaczono poniżej. `hset_family.cc`, `stream_family.cc`, `geo_family.cc`, `score_map.cc`, część `sorted_map.cc`, `compact_object.*`, `string_map/set.*`, `oah_*`, `bptree*`, `dash*` oraz `db_slice.cc:1800-2508` pozostają do kolejnej iteracji.
+
+### M2-26 [P1/P2] `BITFIELD ... OVERFLOW FAIL`: brak `nil` w odpowiedzi + tworzenie/mutacja klucza mimo FAIL
+- **Plik:** `src/server/bitops_family.cc:802-804` (`Set::ApplyTo`), `:871-873` (`IncrBy::ApplyTo`), `:904-907` (visitor ustawia `should_commit_ = true` przed `ApplyTo`), `:951-984` (`StateExecutor::Execute`), `:798-800`/`:866-868` (`bytes.resize` przed `HandleOverflow`).
+- **Przyczyna:** `ApplyTo` zwraca `{}` (nullopt) przy `Policy::FAIL`, a `Execute` robi `if (res) results.push_back(*res);` — nieudane podpole jest pomijane w odpowiedzi zamiast `nil`. `should_commit_` jest ustawiane przed sprawdzeniem overflow, a `bytes.resize(last_byte_offset + 1, 0)` wykonuje się przed `HandleOverflow`, więc klucz jest tworzony/rozszerzany i commitowany mimo FAIL.
+- **Trigger:** `BITFIELD k OVERFLOW FAIL SET u8 0 300` → pusta tablica zamiast `[nil]` i powstaje `k = "\x00"`. `BITFIELD k SET i8 0 5 OVERFLOW FAIL SET i8 0 500` → `[5]` zamiast `[5, nil]`.
+- **Wpływ:** niezgodność protokołu (klienci indeksują wyniki podpole po podpolu), fałszywe tworzenie/modyfikacja kluczy (auto-journal `CO::JOURNALED`).
+- **Pewność:** wysoka (testy w `bitops_family_test.cc` nie pokrywają `OVERFLOW FAIL`).
+- **Fix:** ustawiać `should_commit_` dopiero po sukcesie; rozróżniać „brak wyniku" od FAIL (pushować `nullopt` dla FAIL); przenieść resize po `HandleOverflow`.
+- **Test:** `bitops_family_test.cc`: `BITFIELD k OVERFLOW FAIL SET u8 0 300` → `[nil]`, `EXISTS k == 0`; `... INCRBY u8 0 300` → `[nil]`, brak klucza; mieszanka z `GET`.
+
+### M2-27 [P2] `BITFIELD OVERFLOW SAT`: ujemny `SET` na typie unsigned nasyca do max zamiast 0
+- **Plik:** `src/server/bitops_family.cc:638-663` (`Overflow::UIntOverflow`), `:833-840` (`Set::HandleOverflow` z `incr=0`).
+- **Przyczyna:** `bool underflow = incr < 0 && incr < -*value;` — dla `SET` `incr == 0`, więc `underflow` zawsze `false`; ujemna wartość daje `result = uint64_t(set_value_) > max` → SAT ustawia `max`.
+- **Trigger:** `BITFIELD k OVERFLOW SAT SET u8 0 -1` → 255; Redis → 0.
+- **Pewność:** wysoka co do kodu; semantyka Redis (`newval = i64 > 0 ? unsigned_max : 0`) do potwierdzenia testem.
+- **Fix:** dla `incr == 0` wykrywać underflow po `*value < 0` (lub `set_value_ < 0` w `Set::HandleOverflow`).
+- **Test:** `bitops_family_test.cc`: `SAT SET u8 0 -1` → 0; `SET u8 0 300` → 255; `INCRBY u8 0 -1` → 0.
+
+### M2-28 [P1/P2] `BITOP`: TTL klucza docelowego rozjechany master/replika i niezgodny z Redis
+- **Plik:** `src/server/bitops_family.cc:1243-1264` (`store_cb`), `:341-359` (`ElementAccess::Commit`), `:1462-1464` (rejestracja `CO::NO_AUTOJOURNAL`), `src/server/db_slice.cc:1416-1421` (`PrepareOverwrite` nie usuwa expire).
+- **Przyczyna:** `Commit` robi `PrepareOverwrite` + `SetString` na istniejącym wpisie bez `RemoveExpire` — TTL zostaje w pamięci mastera. Journal (bo `NO_AUTOJOURNAL`) wysyła `SET dest_key op_result` bez `KEEPTTL`/`PXAT`, więc replika/AOF usuwa TTL. Redis przy nadpisaniu przez BITOP czyści TTL (`setKey`), więc master też różni się od Redis.
+- **Trigger:** `SET dest v EX 100; SET src v; BITOP OR dest src` → master: `TTL dest > 0`; replika: `TTL dest == -1`. Także nadpisanie klucza złego typu z TTL (`LPUSH l x; EXPIRE l 100; BITOP OR l src`).
+- **Wpływ:** replikacja/TTL divergence, niezgodność z Redis.
+- **Pewność:** wysoka dla ścieżki master/replika (kod i flagi zweryfikowane); średnia co do dokładnej semantyki Redis (do potwierdzenia testem).
+- **Fix:** w `Commit` (dla BITOP) wywołać `RemoveExpire` przed `SetString` lub journalować z explicytnym `PXAT`/`KEEPTTL`; uzgodnić z Redis.
+- **Test:** `bitops_family_test.cc`: `SET dest v EX 100; BITOP OR dest src` → `TTL dest == -1` na masterze i po replayu; nadpisanie listy z TTL.
+
+### M2-29 [P2 — do weryfikacji] `BITFIELD`/`BITFIELD_RO`: podwójne `Find` i `AddOrFind` w ścieżce read-only
+- **Plik:** `src/server/bitops_family.cc:951-984` (`StateExecutor::Execute`: `Exists()` → `Find(false)` → `Value()` → ponowny `Find(false)` nadpisujący `updater_`), `:304-325`.
+- **Przyczyna:** `ElementAccess::Find` przypisuje nowy `ItAndUpdater` bez `Run()`/`Cancel()` poprzedniego; `~AutoUpdater` co prawda wywoła `Run()`, ale `BITFIELD_RO` (READONLY) i tak może przechodzić przez `Find(false)`/`AddOrFind`. Nie potwierdzono skutku (niska pewność).
+- **Fix:** w ścieżce read-only używać `FindReadOnly`; uniknąć drugiego `Find`.
+- **Test:** test księgowania pamięci/statystyk po `BITFIELD_RO` i `BITFIELD` z wieloma podkomendami.
+
+**Odrzucone po weryfikacji (agent #4):** `MSET`/`MSETNX` z nieparzystą liczbą argumentów **nie jest podatne** — `CommandId::Validate` sprawdza `tail_args.size() % interleave_step_` (`src/server/command_registry.cc:321-323`) i zwraca `wrong number of arguments`; pokrywa to istniejący test `StringFamilyTest.MSetNxOddArgs` (`src/server/string_family_test.cc:1147-1154`).
+
+**Zweryfikowane bez znalezisk w string/bitops/memory:** `OpGetRange`, `CmdSetRange` (limit `kMaxStrLen`), `OpIncrBy` (guardy overflow), `CL.THROTTLE`, `ParseSetParams`/`CmdGetEx`, zakresy `BITFIELD`/`BITCOUNT`/`BITPOS`, `memory_cmd.cc` (`ARENA` waliduje `tid`, `Usage` przez `AwaitBrief` na właściwym shardzie).
+
+### M2-30 [P2 — edge case] `IntervalVisitor::ActionRange`: wrap `uint32` przy `LIMIT` z dużym offsetem
+- **Plik:** `src/server/zset_family.cc:492-509` (linie 497-498: `start += params_.offset; end = min<size_t>(size_t(start) + params_.limit - 1, end); if (start > end) return;`).
+- **Przyczyna:** `start`/`offset` są 32-bit `unsigned`; przy `start + offset >= 2^32` następuje wrap → `start > end` fałszywe i zwracane elementy od początku zamiast pustej tablicy. Praktycznie wymaga zsetu z >2^31 elementami (P2).
+- **Fix:** liczyć w `uint64_t`/`size_t`; test jednostkowy `IntervalVisitor` z `start=UINT32_MAX-1, offset=10` lub `ZRANGE key 0 100 LIMIT <duże> 10` → pusta tablica.
+
+### M2-31 [P2 — do weryfikacji, niska pewność] `ZMPopGeneric` blocking: deref `*key_to_pop` po wybudzeniu
+- **Plik:** `src/server/zset_family.cc:2574-2588`.
+- **Przyczyna:** po `WaitOnWatch(...) == OK` w `cb` ustawiane jest `key_to_pop = *wake_key` tylko gdy `GetWakeKey(...)` ma wartość; w release `DCHECK(key_to_pop.has_value())` znika i `ZPopMinMaxInternal(*key_to_pop, ...)` może dereferencjonować pusty `optional` (np. wybudzenie przez wygaśnięcie/inny klucz/wyścig z `UNBLOCKED`). Nie zweryfikowano kontraktu `WaitOnWatch`/`GetWakeKey` — wymaga potwierdzenia.
+- **Fix:** `if (!key_to_pop) { SendNullArray(); return; }` po `Execute`.
+- **Test:** C++ test `BZMPOP` z równoległym `ZADD` wielu kluczy na różnych shardach / wybudzenie przez `DEL`, oraz python test.
+
+**Zset zweryfikowane bez znalezisk P0/P1:** `CmdZRandMember` (limit `kMaxRandCount` chroni przed `abs(INT_MIN)`), `ZRANGESTORE` na brakującym źródle (`OpResult::v_{}` default — bezpieczne, wynik zgodny z Redis), `ZUNIONSTORE`/`ZDIFFSTORE` z dest jako źródłem, `PopListPack`, `IntervalVisitor::operator()(IndexInterval)` (ujemne/`INT64_MIN` bezpiecznie clampowane), `SortedMap::AddElem`, `ZBooleanOperation`/`ZINTERCARD`, `CmdZAdd` (walidacje NX/XX/GT/LT/INCR). `ZDIFF` odrzucający `SET` jest jawnie testowany (`zset_family_test.cc:1446-1451`) — świadoma różnica, nie bug. **Nie przejrzano:** `stream_family.cc`, `geo_family.cc`, `score_map.cc`, pozostała część `sorted_map.cc`.
