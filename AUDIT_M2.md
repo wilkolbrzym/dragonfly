@@ -298,3 +298,43 @@ Agent #1 przeczytał w całości `src/core/dense_set.{h,cc}`, `src/core/qlist.cc
 - **Test:** `src/core/dense_set_test.cc` — `Shrink` poniżej liczby elementów.
 
 Pozostałe przejrzane fragmenty (`DenseSet` TTL/probing/grow-shrink/iteratory/Scan, `QList` Push/Pop/Insert/Replace/SplitNode/kompresja LZF/ZSTD, `glob_matcher`) — bez potwierdzonych błędów.
+
+---
+
+## Addendum po deadline (agent #5 — list/set/hset + container_utils, wynik częściowy zgłoszony 20:43 UTC)
+
+Agent #5 przeczytał cały `list_family.cc` i `container_utils.{cc,h}` oraz wybrane fragmenty `set_family.cc` (`SPOP`, `SRANDMEMBER`, `SINTER(CARD)`, `SDIFF`, `SUNION`). **`hset_family.cc` nie został przejrzany**; pełny `set_family.cc` (SMOVE/SINTERSTORE/SREM/SSCAN) — częściowo.
+
+### M2-23 [P1] `LMPOP`/`BLMPOP` z `COUNT > 1` journaluje `LPOP key` bez liczby elementów — rozjazd master/replica i AOF
+- **Plik:** `src/server/list_family.cc:616-619` (`OpPop`), wywołania `:1260` (`CmdLMPop`) i `:1298` (`CmdBLMPop`), rejestracja `:1553-1554` (`CO::NO_AUTOJOURNAL`).
+- **Przyczyna:** przy `journal_rewrite=true` `OpPop` zawsze zapisuje `LPOP key`/`RPOP key` bez `count`:
+  ```cpp
+  if (op_args.shard->journal() && journal_rewrite) {
+    string command = dir == ListDir::LEFT ? "LPOP" : "RPOP";
+    RecordJournal(op_args, command, ArgSlice{key});
+  }
+  ```
+  `CmdLMPop`/`CmdBLMPop` wołają `OpPop(..., pop_count, true, true)` z `pop_count` z zakresu `[1, UINT32_MAX]`; obie komendy są `NO_AUTOJOURNAL`, więc to jedyny zapis w journalu. `MoveTwoShards` woła `OpPop(..., 1, ...)` (OK), `PopGeneric` ma `journal_rewrite=false` (OK).
+- **Trigger:** `RPUSH k a b c` → `LMPOP 1 k LEFT COUNT 3` (lub `BLMPOP 0 1 k LEFT COUNT 3`).
+- **Wpływ:** master usuwa 3 elementy, replika/AOF odtwarza pojedyncze `LPOP k` → lista na replice ma o 2 elementy za dużo; dalsze operacje dają różne wyniki (cicha dywergencja danych master↔replica, błędne AOF).
+- **Pewność:** wysoka (kod i flagi sprawdzone); nie odpalano testów replikacji (brak builda).
+- **Fix:** dopisać `count` do journalowanego polecenia gdy `count > 1` (`LPOP key <count>`/`RPOP key <count>`), albo przenieść journaling do handlerów i logować oryginalne `LMPOP ... COUNT n`; `journal_rewrite` zostawić tylko dla `count == 1`.
+- **Test:** w `tests/dragonfly/replication_test.py` (lub istniejącym teście LMPOP+journal): `LMPOP 1 k RIGHT COUNT 3` / `BLMPOP` i porównanie `LRANGE k 0 -1` na masterze i replice; analogicznie `debug reload`/AOF.
+
+### M2-24 [P2] Indeksy/`count` w komendach list parsowane jako `int32_t` zamiast 64-bit
+- **Plik:** `src/server/list_family.cc:1420` (`LINDEX`), `:1463` (`LTRIM`), `:1476` (`LRANGE`), `:1494` (`LREM`), `:1508` (`LSET`).
+- **Przyczyna:** `parser.Next<..., int32_t, ...>()`, podczas gdy Redis przyjmuje 64-bitowe indeksy/count; np. `LRANGE k 0 3000000000` zwraca błąd parsowania zamiast wyniku.
+- **Uwaga przy naprawie:** `OpRem` (`list_family.cc:769-772`) robi `if (count < 0) count = -count;` na `long` — po rozszerzeniu do `int64_t` negacja `INT64_MIN` byłaby UB; użyć `uint64_t`/`llabs` z obsługą `INT64_MIN`.
+- **Wpływ:** niezgodność z Redis (błędne odpowiedzi), brak korupcji.
+- **Fix:** parsować jako `int64_t` i bezpiecznie normalizować zakresy; testy graniczne `LRANGE k 0 4294967296`, `LREM k -9223372036854775808 x`, `LINDEX k 2147483648`.
+
+### M2-25 [P2, niska osiągalność] `OpMoveSingleShard`: niezaznaczone `OpResult` po ponownym `FindMutable(src)`
+- **Plik:** `src/server/list_family.cc:492-504`.
+- **Przyczyna:** po `AddOrFind(dest)` kod robi `src_res = db_slice.FindMutable(op_args.db_cntx, src, OBJ_LIST);` i od razu `src_it = src_res->it;` bez sprawdzenia statusu. Gdy `FindMutable` zwróci błąd (np. eviction przy `maxmemory` usunie `src` lub klucz wygaśnie), `operator->` zwraca domyślnie skonstruowany `ItAndUpdater`, a dalsze `Launder`/`DelAtomic` operuje na niepoprawnym iteratorze.
+- **Trigger:** `LMOVE src dst LEFT RIGHT` w warunkach OOM/eviction (trudny do deterministycznego odtworzenia).
+- **Fix:** sprawdzić status `FindMutable` (`RETURN_ON_BAD_STATUS`) i obsłużyć `KEY_NOTFOUND`.
+- **Test:** test z `--maxmemory` wymuszającym eviction w trakcie `LMOVE` lub mock `DbSlice`.
+
+**Ustalenia odrzucone po weryfikacji maszyny 2:** zgłoszony przez agenta #5 brak `post_updater.Run()` w `OpMoveSingleShard`/`OpSet` **nie jest błędem** — `DbSlice::AutoUpdater::~AutoUpdater()` (`src/server/db_slice.cc:616-618`) wywołuje `Run()` automatycznie (sprawdzone). Podobnie `CmdLPos` na `KEY_NOTFOUND` polega na domyślnie pustym `std::vector` w `OpResult` — działa poprawnie, jedynie ryzyko utrzymaniowe.
+
+Sprawdzone bez zastrzeżeń: `container_utils` (`IterateList`/`IterateSortedSet`/`IterateSet`/`IterateMap`, `FindFirstNonEmpty`, `RunCbOnFirstNonEmptyBlocking`, `BPopPusher`), `ListPack::Pop/Push/At/Pos/Find/Remove`, `OpTrim`, `OpRange`, `OpPop` (klampowanie count), `SPOP`/`SRANDMEMBER` (fragmenty).
